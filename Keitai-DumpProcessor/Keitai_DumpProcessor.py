@@ -35,6 +35,7 @@ from Keitai_Formats import detected_payloads, is_http_container, nf32_responses
 from Keitai_Java import APPLI_EXTENSIONS, iter_sort_inputs, prepare_java
 from Keitai_ExternalTools import KEITAI_TOOLS, MLD_TOOLS, ToolConfigurationError, resolve_tool, settings_path
 from Keitai_Melodies import process_melodies
+from Keitai_Sony import sony_assets, sony_container, MAX_CONTAINER_BYTES
 
 try:
     from PIL import Image
@@ -67,6 +68,7 @@ MELODIES_EXTS = {'.mld', '.mel', '.dwn'}
 TORUCA_EXTS = {'.trc'}
 VIDEO_EXTS = {'.3gp', '.3g2', '.mp4', '.m4a', '.mp2'}
 PDF_EXTS = {'.pdf'}
+AUDIO_EXTS = {'.amr', '.awb'}
 
 CATEGORIES_ORDER = [
     "emoji",
@@ -87,6 +89,8 @@ CATEGORIES_ORDER = [
     "melodies",
     "toruca",
     "videos",
+    "audio",
+    "system icons",
 ]
 
 # categories that receive a phone suffix
@@ -494,8 +498,45 @@ def extract_gifs_from_afd(src: Path, out_base: Path, inp_root: Path, flatten: bo
 
 # -------- Classification --------
 
+def process_sony_file(src, out, inp, flatten, dry_run, phone_tag, counts, move=False):
+    """Keep the exact container before exporting any decoded derivatives."""
+    with src.open('rb') as stream:
+        category = sony_container(stream.read(16))
+    original = unique_path(build_dest(out, category, src, inp, flatten))
+    if dry_run:
+        print(f"[DRY] COPY Sony container {src} -> {original}")
+    else:
+        copy_or_move(src, original, move=False)
+    counts[category] += 1
+    if src.stat().st_size > MAX_CONTAINER_BYTES:
+        print(f"[WARN] Sony container retained without decoding (size limit): {src}", file=sys.stderr)
+        return
+    damaged = False
+    for asset in sony_assets(src.read_bytes(), src.stem):
+        if asset.warning:
+            damaged = True
+            print(f"[WARN] Sony image retained in original container: {src}: {asset.name}: {asset.warning}", file=sys.stderr)
+            continue
+        name = Path(sanitize_filename(asset.name))
+        dest = build_dest_forced_name(out, asset.category, src.parent.relative_to(inp),
+                                     flatten, name.stem, name.suffix)
+        dest = unique_path(append_phone_suffix(dest, asset.category, phone_tag))
+        if dry_run:
+            print(f"[DRY] EXTRACT Sony asset {src} -> {dest}")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(asset.data)
+        counts[asset.category] += 1
+    if move and not dry_run and not damaged:
+        src.unlink()
+
 def classify(path: Path) -> Tuple[Optional[str], Optional[str]]:
     ext = path.suffix.lower()
+
+    with path.open('rb') as stream:
+        sony_category = sony_container(stream.read(16))
+    if sony_category:
+        return sony_category, "extract_sony"
 
     if ext in GIF_EXTS:
         return ("emoji" if is_emoji_gif(path) else "gifs"), None
@@ -534,6 +575,8 @@ def classify(path: Path) -> Tuple[Optional[str], Optional[str]]:
         return "toruca", None
     if ext in VIDEO_EXTS:
         return "videos", None
+    if ext in AUDIO_EXTS:
+        return "audio", None
 
     if ext in JPG_EXTS | PNG_EXTS | BMP_EXTS:
         if is_camera_photo(path):
@@ -928,7 +971,11 @@ def sort_dump(args, original_input: Path, out: Path, java):
             try:
                 category, action = classify(src)
                 
-                if action == "extract_afd_gifs":
+                if action == "extract_sony":
+                    process_sony_file(src, out, inp, args.flatten, args.dry_run,
+                                      phone_tag, counts, move=args.move)
+
+                elif action == "extract_afd_gifs":
                     # Extract before a --move removes the input container.
                     gif_count = extract_gifs_from_afd(src, out, inp, args.flatten, args.dry_run, phone_tag, corrupt_images)
                     afd_gifs_extracted += gif_count

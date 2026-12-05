@@ -19,6 +19,7 @@ import zipfile
 from PIL import Image
 from Keitai_Media import find_gifs, image_info, media_end
 from Keitai_Formats import detected_payloads, nf32_responses
+from Keitai_Sony import sony_assets, sony_container
 
 MAX_MEMBER = 64 * 1024 * 1024
 MAX_ARCHIVE = 256 * 1024 * 1024
@@ -130,7 +131,7 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
         source_group = safe_name(src.stem) + '_' + digest(rel.as_posix().encode())[:8]
         group = Path(source_group) if flatten else rel.parent / source_group
 
-        def emit(payload, category, name, offset=None, validation='preserved', relative=None):
+        def emit(payload, category, name, offset=None, validation='preserved', relative=None, verify_image=True):
             name = safe_name(name)
             if phone and category in legacy.PHONE_SUFFIX_CATS:
                 name = Path(name).stem + '_' + legacy.sanitize_tag(phone) + Path(name).suffix
@@ -142,7 +143,7 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                 raise ValueError('Output path escapes destination')
             info = dict(path=dest_rel.as_posix(), bytes=len(payload), sha256=digest(payload),
                         offset=offset, validation=validation, category=category)
-            if Path(name).suffix.lower() in IMAGE_EXTS:
+            if verify_image and Path(name).suffix.lower() in IMAGE_EXTS:
                 try:
                     info.update(image_info(payload))
                     info['validation'] = 'all image frames decoded'
@@ -285,6 +286,14 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                     except ValueError as error:
                         record['notes'].append(f'Unparsed icon data at {pos:#x}: {error}')
                         break
+            elif (sony_category := sony_container(data[:16])):
+                emit(data, sony_category, src.name, validation='original Sony/Symbian container retained', verify_image=False)
+                for asset in sony_assets(data, src.stem):
+                    if asset.warning:
+                        record['notes'].append(f'Unparsed Sony bitmap {asset.name}: {asset.warning}')
+                    else:
+                        emit(asset.data, asset.category, asset.name, asset.offset,
+                             validation='MBM decoded to PNG' if asset.name.endswith('.png') else 'DesignDress section bounds checked')
             elif (payloads := detected_payloads(src)):
                 categories = {'.jpg': 'jpgs', '.gif': 'gifs', '.png': 'png', '.bmp': 'bmp',
                               '.swf': 'flash', '.pdf': 'pdf', '.mld': 'melodies', '.mid': 'midi',

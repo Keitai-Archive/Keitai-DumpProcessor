@@ -1,8 +1,4 @@
-"""Recognize standalone media and bounded NEC containers from their headers.
-
-Only documented-by-structure offsets/lengths are used. Media signatures inside
-arbitrary app archives, databases, or compressed assets are not carved.
-"""
+"""Recognize standalone media and bounded NEC containers from their headers."""
 from dataclasses import dataclass
 from pathlib import Path
 import struct
