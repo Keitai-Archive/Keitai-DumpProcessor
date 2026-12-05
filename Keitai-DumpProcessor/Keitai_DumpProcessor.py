@@ -12,7 +12,7 @@ Recursive sorter for Keitai assets with:
 
 Usage:
   python Keitai_DumpProcessor.py /path/to/input /path/to/output
-  python Keitai_DumpProcessor.py --p "SH-10C" --flatten /in /out
+  python Keitai_DumpProcessor.py --p "SH-10C" --no-flatten /in /out
 """
 
 import argparse
@@ -23,6 +23,7 @@ import tempfile
 import mimetypes
 import subprocess
 import re
+import struct
 import zipfile
 import io
 from typing import Optional, Tuple
@@ -30,6 +31,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 from Keitai_PanasonicHeaderStrip import scan_and_strip_dir, PREAMBLE_OFFSET
 from Keitai_Media import find_gifs, image_info
+from Keitai_Java import APPLI_EXTENSIONS, iter_sort_inputs, prepare_java
+from Keitai_ExternalTools import KEITAI_TOOLS, MLD_TOOLS, ToolConfigurationError, resolve_tool, settings_path
+from Keitai_Melodies import process_melodies
 
 try:
     from PIL import Image
@@ -47,7 +51,7 @@ except Exception:
 
 # -------- Config / Mappings --------
 
-APPLI_EXTS = {'.jar', '.jam', '.sp', '.scr', '.jad', '.rms'}
+APPLI_EXTS = APPLI_EXTENSIONS
 KISEKAE_EXTS = {'.ucp', '.ucm', '.vui'}
 MACHICHARA_EXTS = {'.cfd', '.mmd'}
 FLASH_EXTS = {'.swf'}
@@ -92,11 +96,12 @@ PHONE_SUFFIX_FMT = "_{tag}"
 
 # -------- Helpers --------
 
-def is_file_all_zeros(fp: Path) -> bool:
+def is_file_all_zeros(fp: Path, offset: int = 0) -> bool:
     """Check if a file contains only null bytes (0x00)."""
     try:
         chunk_size = 1024 * 1024  # 1MB chunks
         with open(fp, 'rb') as f:
+            f.seek(offset)
             while True:
                 chunk = f.read(chunk_size)
                 if not chunk:
@@ -106,6 +111,62 @@ def is_file_all_zeros(fp: Path) -> bool:
         return True
     except Exception:
         return False
+
+def is_empty_scratchpad(fp: Path) -> bool:
+    """Recognize raw empty SPs and SPs with KeitaiTools' 64-byte size table."""
+    if is_file_all_zeros(fp):
+        return True
+    try:
+        with fp.open('rb') as stream:
+            header = stream.read(64)
+        if len(header) != 64:
+            return False
+        sizes = []
+        padding = False
+        for size in struct.unpack('<16I', header):
+            if size == 0xFFFFFFFF:
+                padding = True
+            elif padding:
+                return False
+            else:
+                sizes.append(size)
+        if sizes and sum(sizes) == fp.stat().st_size - 64:
+            return is_file_all_zeros(fp, offset=64)
+    except OSError:
+        pass
+    return False
+
+
+def plan_appli_destinations(root: Path, files, input_root: Path, output: Path,
+                            flatten: bool, reserved: set):
+    """Reserve one basename for each app's entire JAR/JAM/SP/SDF set."""
+    groups = {}
+    for name in files:
+        path = root / name
+        if path.suffix.lower() in APPLI_EXTS:
+            groups.setdefault(path.stem.casefold(), []).append(path)
+    targets, empty = {}, set()
+    for paths in groups.values():
+        is_empty = any(p.suffix.lower() == '.sp' and is_empty_scratchpad(p) for p in paths)
+        folder = output / 'appli'
+        if is_empty:
+            folder /= 'Empty_SP'
+            empty.update(paths)
+        if not flatten:
+            folder /= root.relative_to(input_root)
+        stem = paths[0].stem
+        index = 0
+        while True:
+            basename = stem if index == 0 else f'{stem}_{index}'
+            # Reserve missing components too, so separate apps stay separate.
+            candidates = [folder / (basename + ext) for ext in APPLI_EXTS]
+            if all(not p.exists() and str(p).casefold() not in reserved for p in candidates):
+                break
+            index += 1
+        reserved.update(str(p).casefold() for p in candidates)
+        targets.update({p: folder / (basename + p.suffix) for p in paths})
+    return targets, empty
+
 
 def is_image_corrupt(fp: Path) -> bool:
     """
@@ -691,20 +752,44 @@ def process_mhtdmt_file(src_container: Path, out_base: Path, inp_root: Path,
 
 def main():
     parser = argparse.ArgumentParser(description="Sort keitai-related files into category folders.")
-    parser.add_argument("input_dir", type=Path)
-    parser.add_argument("output_dir", type=Path)
+    parser.add_argument("input_dir", type=Path, nargs="?")
+    parser.add_argument("output_dir", type=Path, nargs="?")
     parser.add_argument("--move", action="store_true", help="Move files instead of copying.")
-    parser.add_argument("--flatten", action="store_true", help="Do not preserve relative subfolder structure under each category.")
+    parser.add_argument("--flatten", action=argparse.BooleanOptionalAction, default=True,
+                        help="Flatten output within each category (default). Use --no-flatten to preserve source subfolders.")
     parser.add_argument("--dry-run", action="store_true", help="Show what would happen without writing files.")
     parser.add_argument("--complete", action="store_true", help="Archive every input and export recognized assets with a per-file manifest; requires a fresh output folder.")
     parser.add_argument("--p", dest="phone", type=str, default="", help="Phone model tag to append to GIF/JPG/BMP/emoji filenames (e.g., SH-10C).")
+    parser.add_argument("--keitai-tools", type=Path, help="External KeitaiTools folder (or kttools.py); remembered after use.")
+    parser.add_argument("--mld-tools", type=Path, help="External mld-tools folder (or extract_mld.py); remembered after use.")
+    parser.add_argument("--configure-tools", action="store_true", help="Set up and remember external tool folders without processing a dump.")
+    parser.add_argument("--skip-java", action="store_true", help="Skip automatic raw Java discovery and conversion.")
+    parser.add_argument("--skip-mld", action="store_true", help="Keep sorted melodies without running mld-tools.")
     args = parser.parse_args()
+
+    if args.configure_tools:
+        if args.dry_run:
+            parser.error("--configure-tools cannot be combined with --dry-run.")
+        errors = 0
+        for tool, supplied in ((KEITAI_TOOLS, args.keitai_tools), (MLD_TOOLS, args.mld_tools)):
+            try:
+                resolve_tool(tool, supplied)
+            except ToolConfigurationError as exc:
+                print(f"[WARN] {exc}", file=sys.stderr)
+                errors += 1
+        print(f"Tool settings: {settings_path()}")
+        return 1 if errors else 0
+    if args.input_dir is None or args.output_dir is None:
+        parser.error("input_dir and output_dir are required unless --configure-tools is used.")
 
     inp = args.input_dir.resolve()
     out = args.output_dir.resolve()
     if not inp.exists() or not inp.is_dir():
         print(f"Input directory does not exist: {inp}", file=sys.stderr)
         sys.exit(2)
+
+    if inp == out:
+        parser.error("Input and output directories must be different.")
 
     if args.complete:
         from Keitai_AssetRecovery import process_tree
@@ -715,6 +800,12 @@ def main():
             parser.exit(2, f"Complete export failed: {error}\n")
         return 1 if result['summary']['statuses'].get('error') else 0
 
+    with prepare_java(inp, out, tools=args.keitai_tools, dry_run=args.dry_run,
+                      enabled=not args.skip_java) as java:
+        return sort_dump(args, inp, out, java)
+
+
+def sort_dump(args, original_input: Path, out: Path, java):
     # decide based on the ORIGINAL phone string (not the sanitized one)
     phone_raw = (args.phone or "").strip()
     auto_strip_preamble = phone_raw.lower().startswith("p")
@@ -733,12 +824,13 @@ def main():
     # track corrupt images
     corrupt_images = {"emoji": 0, "gifs": 0, "jpgs": 0, "png": 0, "bmp": 0, "camera photos": 0}
 
-    errors = 0
+    errors = java.errors
     unsupported_img_files = 0
     processed_dirs = set()
-    processed_files = set()  # Track files we've already processed (for empty SP handling)
+    reserved_appli = set()
 
-    for root, dirs, files in os.walk(inp):
+    for inp, root, dirs, files in iter_sort_inputs(original_input, java.generated_root,
+                                                  out, java.consumed_files):
         root_path = Path(root)
 
         # If phone model starts with 'p', strip 0x50 junk headers in-place for JPG/GIF/SWF in this folder
@@ -749,61 +841,11 @@ def main():
             linkskip_paths.update(res_skipped)
             processed_dirs.add(root_path)
 
-        # Pre-pass: Check for empty SP files and move matching JAR/JAM/SP as a set
-        for fname in files:
-            src = root_path / fname
-            
-            # Skip link-like files
-            if auto_strip_preamble and src in linkskip_paths:
-                continue
-            
-            if src.suffix.lower() == '.sp' and src not in processed_files:
-                # Check if SP is empty (all zeros)
-                if is_file_all_zeros(src):
-                    stem = src.stem
-                    # Find matching JAR and JAM files
-                    matching_files = [src]  # Start with the SP file itself
-                    
-                    for ext in ['.jar', '.jam']:
-                        match_file = root_path / f"{stem}{ext}"
-                        if match_file.exists() and match_file.is_file():
-                            # Skip if it's a link-like file
-                            if auto_strip_preamble and match_file in linkskip_paths:
-                                continue
-                            matching_files.append(match_file)
-                    
-                    # Move all matching files to Empty_SP subfolder
-                    for match_src in matching_files:
-                        if match_src in processed_files:
-                            continue
-                        
-                        try:
-                            rel_parent = match_src.parent.relative_to(inp) if match_src.parent != inp else Path()
-                            if args.flatten:
-                                dest = out / "appli" / "Empty_SP" / match_src.name
-                            else:
-                                dest = out / "appli" / "Empty_SP" / rel_parent / match_src.name
-                            
-                            dest = unique_path(dest)
-                            
-                            if args.dry_run:
-                                print(f"[DRY] {'MOVE' if args.move else 'COPY'} (Empty SP) {match_src} -> {dest}")
-                            else:
-                                copy_or_move(match_src, dest, move=args.move)
-                            
-                            counts["appli"] += 1
-                            empty_sp_files += 1
-                            processed_files.add(match_src)
-                        except Exception as e:
-                            errors += 1
-                            print(f"[WARN] Failed to process empty SP match {match_src}: {e}", file=sys.stderr)
+        appli_targets, empty_appli = plan_appli_destinations(
+            root_path, files, inp, out, args.flatten, reserved_appli)
 
         for fname in files:
             src = root_path / fname
-
-            # Skip if already processed by empty SP handler
-            if src in processed_files:
-                continue
 
             # if this file was identified as a link-like fake, skip it completely
             if auto_strip_preamble and src in linkskip_paths:
@@ -874,7 +916,7 @@ def main():
                         is_corrupt = is_image_corrupt(src)
                     
                     # Build destination path
-                    dest = build_dest(out, category, src, inp, args.flatten)
+                    dest = appli_targets[src] if category == "appli" else build_dest(out, category, src, inp, args.flatten)
                     dest = append_phone_suffix(dest, category, phone_tag)
                     
                     # If corrupt, move to Corrupt subfolder
@@ -887,14 +929,18 @@ def main():
                             dest = out / category / "Corrupt" / rel_parent / dest.name
                         corrupt_images[category] += 1
                     
-                    dest = unique_path(dest)
+                    if category != "appli":
+                        dest = unique_path(dest)
                     
                     if args.dry_run:
                         corrupt_tag = " (CORRUPT)" if is_corrupt else ""
-                        print(f"[DRY] {'MOVE' if args.move else 'COPY'}{corrupt_tag} {src} -> {dest}")
+                        empty_tag = " (Empty SP)" if src in empty_appli else ""
+                        print(f"[DRY] {'MOVE' if args.move else 'COPY'}{corrupt_tag}{empty_tag} {src} -> {dest}")
                     else:
                         copy_or_move(src, dest, move=args.move)
                     counts[category] += 1
+                    if src in empty_appli:
+                        empty_sp_files += 1
                 else:
                     continue
 
@@ -908,32 +954,8 @@ def main():
     # --- Post-pass: dedupe/rename MLDs with extract_mld.py (once) ---
     try:
         melodies_in_dir = Path(out) / "melodies"
-        if melodies_in_dir.is_dir():
-            temp_out = Path(out) / "temp"
-
-            if not args.dry_run and temp_out.exists():
-                shutil.rmtree(temp_out, ignore_errors=True)
-
-            cmd = [
-                sys.executable,
-                str(Path(__file__).resolve().parent / "Support_Scripts" / "mld-tools-main" / "extract_mld.py"),
-                str(melodies_in_dir),
-                "--out", str(temp_out),
-            ]
-
-            if args.dry_run:
-                print(f"[DRY] RUN {' '.join(map(str, cmd))}")
-                print(f"[DRY] Would remove {melodies_in_dir} and rename {temp_out} -> {melodies_in_dir}")
-            else:
-                subprocess.run(cmd, check=True)
-                if temp_out.is_dir() and any(temp_out.iterdir()):
-                    # Keep staged source files, including anything the MLD parser
-                    # did not understand. Put derivatives alongside them.
-                    converted = melodies_in_dir / 'extracted'
-                    converted.mkdir(exist_ok=True)
-                    for item in temp_out.iterdir():
-                        shutil.move(str(item), str(unique_path(converted / item.name)))
-                    temp_out.rmdir()
+        if melodies_in_dir.is_dir() and not args.skip_mld:
+            process_melodies(melodies_in_dir, tools=args.mld_tools, dry_run=args.dry_run)
     except subprocess.CalledProcessError as e:
         errors += 1
         print(f"[WARN] extract_mld.py failed with exit code {e.returncode}: {e}", file=sys.stderr)
@@ -977,6 +999,8 @@ def main():
         for ext, n in sorted(by_ext.items()):
             print(f"{ext:6s}: {n}")
         print(f"TOTAL : {skip_total}")
+
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

@@ -25,6 +25,9 @@
     <Compile Include="Keitai_AssetRecovery.py" />
     <Compile Include="Keitai_Media.py" />
     <Compile Include="Keitai_PanasonicHeaderStrip.py" />
+    <Compile Include="Keitai_ExternalTools.py" />
+    <Compile Include="Keitai_Java.py" />
+    <Compile Include="Keitai_Melodies.py" />
   </ItemGroup>
   <Import Project="$(MSBuildExtensionsPath32)\Microsoft\VisualStudio\v$(VisualStudioVersion)\Python Tools\Microsoft.PythonTools.targets" />
   <!-- Uncomment the CoreCompile target to enable the Build command in
