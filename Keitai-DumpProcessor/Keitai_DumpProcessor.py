@@ -30,7 +30,8 @@ from typing import Optional, Tuple
 from pathlib import Path
 from urllib.parse import urlparse
 from Keitai_PanasonicHeaderStrip import scan_and_strip_dir, PREAMBLE_OFFSET
-from Keitai_Media import find_gifs, image_info
+from Keitai_Media import find_gifs, image_info, media_end
+from Keitai_Formats import detected_payloads, is_http_container, nf32_responses
 from Keitai_Java import APPLI_EXTENSIONS, iter_sort_inputs, prepare_java
 from Keitai_ExternalTools import KEITAI_TOOLS, MLD_TOOLS, ToolConfigurationError, resolve_tool, settings_path
 from Keitai_Melodies import process_melodies
@@ -64,7 +65,7 @@ GIF_EXTS = {'.gif'}
 MIDI_EXTS = {'.mid'}
 MELODIES_EXTS = {'.mld', '.mel', '.dwn'}
 TORUCA_EXTS = {'.trc'}
-VIDEO_EXTS = {'.3gp', '.mp2'}
+VIDEO_EXTS = {'.3gp', '.3g2', '.mp4', '.m4a', '.mp2'}
 PDF_EXTS = {'.pdf'}
 
 CATEGORIES_ORDER = [
@@ -184,10 +185,10 @@ def preprocess_mhtml(raw: bytes) -> bytes:
     Some containers (e.g., Decomail DMT) prepend a non-MIME line like 'Decomail-Template'
     before the real MIME headers. Trim to the first MIME header if found.
     """
-    for marker in (b"MIME-Version:", b"Content-Type:"):
-        i = raw.find(marker)
-        if 0 <= i < 512:
-            return raw[i:]
+    starts = [raw.find(marker) for marker in (b"MIME-Version:", b"Content-Type:")]
+    starts = [i for i in starts if 0 <= i < 512]
+    if starts:
+        return raw[min(starts):]
     return raw
 
 def is_camera_image(im) -> bool:
@@ -308,36 +309,66 @@ def write_img_payload_as_jpg(src: Path, dest: Path) -> None:
 
 def process_img_file(src: Path, out_base: Path, rel_parent: Path,
                      flatten: bool, dry_run: bool, phone_tag: str,
-                     counts: dict, corrupt_tracker: dict, move: bool = False):
-    offset = img_payload_offset(src)
-    payload = src.read_bytes()[offset:]
-    category = "jpgs"
-    try:
-        with Image.open(io.BytesIO(payload)) as im:
-            if is_camera_image(im):
-                category = "camera photos"
-    except Exception:
-        pass  # Preserve a damaged JPEG in Corrupt for further recovery.
-    base = extract_img_header_name(src)
-    dest = build_dest_forced_name(out_base, category, rel_parent, flatten, base, ".jpg")
-    dest = append_phone_suffix(dest, category, phone_tag)
-    if dry_run:
-        print(f"[DRY] EXTRACT .img at {offset:#x} {src} -> {dest}")
-    else:
+                     counts: dict, corrupt_tracker: dict, move: bool = False,
+                     name_prefix: str = ""):
+    """Export bounded payloads, preserving damaged media for later recovery."""
+    payloads = detected_payloads(src)
+    if not payloads:
+        raise UnsupportedImageContainer("No supported media payload in this container")
+    damaged = False
+    image_extensions = {'.jpg', '.gif', '.png', '.bmp'}
+    categories = {'.jpg': 'jpgs', '.gif': 'gifs', '.png': 'png', '.bmp': 'bmp',
+                  '.swf': 'flash', '.pdf': 'pdf', '.mld': 'melodies', '.mid': 'midi',
+                  '.3gp': 'videos', '.3g2': 'videos', '.mp4': 'videos', '.m4a': 'videos'}
+    for item in payloads:
+        category = categories[item.extension]
+        warning = item.warning
+        if item.extension in image_extensions | {'.swf'}:
+            with src.open('rb') as stream:
+                stream.seek(item.offset)
+                data = stream.read(item.size)
+            try:
+                if item.extension in image_extensions:
+                    with Image.open(io.BytesIO(data)) as im:
+                        if item.extension == '.gif':
+                            category = 'emoji' if im.size == (20, 20) else 'gifs'
+                        elif is_camera_image(im):
+                            category = 'camera photos'
+                    image_info(data)
+                else:
+                    media_end(data)
+            except Exception as error:
+                warning = warning or str(error)
+        base = name_prefix + sanitize_filename(item.name)
+        destination_base = out_base
+        if warning:
+            damaged = True
+            print(f"[WARN] Media preserved with integrity warning: {src}: {warning}", file=sys.stderr)
+            destination_base = out_base / category / 'Corrupt'
+            dest = destination_base / (base + item.extension) if flatten else destination_base / rel_parent / (base + item.extension)
+            if category in corrupt_tracker:
+                corrupt_tracker[category] += 1
+        else:
+            dest = build_dest_forced_name(out_base, category, rel_parent, flatten, base, item.extension)
+        dest = append_phone_suffix(dest, category, phone_tag)
         dest = unique_path(dest)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(payload)
-        corrupt = is_image_corrupt(dest)
-        if corrupt:
-            # Resolve collisions in the FINAL directory as well; otherwise each
-            # failed extraction can overwrite the previous Corrupt file.
-            corrupt_dest = unique_path(dest.parent / "Corrupt" / dest.name)
-            corrupt_dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(dest), str(corrupt_dest))
-            corrupt_tracker[category] += 1
-        if move and not corrupt:
-            src.unlink()
-    counts[category] += 1
+        if dry_run:
+            print(f"[DRY] EXTRACT media at {item.offset:#x} {src} -> {dest}")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with src.open('rb') as source, dest.open('wb') as target:
+                source.seek(item.offset)
+                remaining = item.size
+                while remaining:
+                    chunk = source.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise OSError(f"Media payload ended early: {src}")
+                    target.write(chunk)
+                    remaining -= len(chunk)
+        counts[category] += 1
+    if move and not dry_run and not damaged:
+        src.unlink()
+
 
 def build_dest(base_out: Path, category: str, src: Path, root_in: Path, flatten: bool, new_ext: Optional[str]=None) -> Path:
     rel = src.relative_to(root_in)
@@ -490,6 +521,10 @@ def classify(path: Path) -> Tuple[Optional[str], Optional[str]]:
     if ext in HTML_EXTS:
         return "html", None
     if ext in PDF_EXTS:
+        with path.open('rb') as stream:
+            wrapped = stream.read(37)
+        if wrapped.startswith(b'docomo:') and wrapped[32:37] == b'%PDF-':
+            return "pdf", "extract_detected_assets"
         return "pdf", None
     if ext in MELODIES_EXTS:
         return "melodies", "process_mlds"
@@ -516,6 +551,11 @@ def classify(path: Path) -> Tuple[Optional[str], Optional[str]]:
     if ext in ('.mht', '.dmt'):
         return None, "extract_mhtdmt"
 
+    if is_http_container(path):
+        return None, "extract_mhtdmt"
+    payloads = detected_payloads(path)
+    if payloads:
+        return None, "extract_detected_assets"
     return None, None
 
 # -------- MHTML / HTTP-dump extraction --------
@@ -539,6 +579,11 @@ def _guess_name_from_part(part, idx: int) -> str:
     if '.' not in base:
         ext = mimetypes.guess_extension(part.get_content_type()) or ''
         base += ext
+    mime_ext = _ext_from_ctype(part.get_content_type())
+    if mime_ext and Path(base).suffix.lower() not in {'.swf', '.gif', '.jpg', '.jpeg', '.png',
+                                                   '.bmp', '.html', '.htm', '.pdf', '.3gp',
+                                                   '.3g2', '.mp4', '.m4a', '.mid'}:
+        base = Path(base).stem + mime_ext
     return base
 
 def process_mhtml_standard(raw: bytes, container_path: Path, out_base: Path, inp_root: Path,
@@ -563,8 +608,9 @@ def process_mhtml_standard(raw: bytes, container_path: Path, out_base: Path, inp
             name_probe = _guess_name_from_part(part, idx)
             ext = Path(name_probe).suffix.lower()
             allowed_ctypes = {"application/x-shockwave-flash", "image/gif", "image/jpeg",
-                              "image/png", "image/bmp", "text/html", "application/pdf"}
-            allowed_exts   = {'.swf', '.gif', '.jpg', '.jpeg', '.png', '.bmp', '.html', '.htm', '.pdf'}
+                              "image/png", "image/bmp", "text/html", "application/pdf",
+                              "video/3gpp", "audio/3gpp", "video/3gpp2", "video/mp4", "audio/mp4", "audio/midi"}
+            allowed_exts   = {'.swf', '.gif', '.jpg', '.jpeg', '.png', '.bmp', '.html', '.htm', '.pdf', '.3gp', '.3g2', '.mp4', '.m4a', '.mid'}
             if ctype not in allowed_ctypes and ext not in allowed_exts:
                 continue
 
@@ -583,9 +629,10 @@ def process_mhtml_standard(raw: bytes, container_path: Path, out_base: Path, inp
             if not category and not action:
                 continue
 
-            if action == "extract_img_header_jpg":
+            if action in ("extract_img_header_jpg", "extract_detected_assets"):
                 process_img_file(stage_path, out_base, rel_parent / group,
-                                 flatten, dry_run, phone_tag, counts, corrupt_tracker)
+                                 flatten, dry_run, phone_tag, counts, corrupt_tracker,
+                                 name_prefix=group + "_" if flatten else "")
                 extracted_any = True
             else:
                 if not flatten:
@@ -657,6 +704,16 @@ def _ext_from_ctype(ctype: str) -> Optional[str]:
         return '.png'
     if 'image/bmp' in ctype:
         return '.bmp'
+    if '3gpp2' in ctype:
+        return '.3g2'
+    if '3gpp' in ctype:
+        return '.3gp'
+    if 'video/mp4' in ctype:
+        return '.mp4'
+    if 'audio/mp4' in ctype:
+        return '.m4a'
+    if 'audio/midi' in ctype:
+        return '.mid'
     if 'text/html' in ctype or 'application/xhtml+xml' in ctype:
         return '.html'
     if 'application/pdf' in ctype:
@@ -700,9 +757,10 @@ def process_httpdump(raw: bytes, container_path: Path, out_base: Path, inp_root:
             if not category and not action:
                 continue
 
-            if action == "extract_img_header_jpg":
+            if action in ("extract_img_header_jpg", "extract_detected_assets"):
                 process_img_file(stage_path, out_base, rel_parent / group,
-                                 flatten, dry_run, phone_tag, counts, corrupt_tracker)
+                                 flatten, dry_run, phone_tag, counts, corrupt_tracker,
+                                 name_prefix=group + "_" if flatten else "")
                 extracted_any = True
             else:
                 if not flatten:
@@ -740,10 +798,24 @@ def process_httpdump(raw: bytes, container_path: Path, out_base: Path, inp_root:
 def process_mhtdmt_file(src_container: Path, out_base: Path, inp_root: Path,
                         flatten: bool, counts: dict, dry_run: bool, phone_tag: str, corrupt_tracker: dict):
     raw = src_container.read_bytes()
-    raw = preprocess_mhtml(raw)
+    if raw.startswith(b'NF32PS00'):
+        messages, tail = nf32_responses(raw)
+        recovered = False
+        for index, message in enumerate(messages):
+            label = src_container.with_name(src_container.stem + f"_response{index:03d}")
+            recovered = process_httpdump(message, label, out_base, inp_root,
+                                        flatten, counts, dry_run, phone_tag, corrupt_tracker) or recovered
+        if tail and any(byte not in (0, 255) for byte in tail):
+            print(f"[WARN] Saved-page tail retained in source: {src_container}", file=sys.stderr)
+            recovered = process_httpdump(tail, src_container.with_name(src_container.stem + "_tail"),
+                                        out_base, inp_root, flatten, counts, dry_run,
+                                        phone_tag, corrupt_tracker) or recovered
+        return recovered
+    # Keep the original HTTP responses for fallback; trimming to a MIME header
+    # would otherwise remove the first response and silently lose its payload.
     # Try real MHTML first
     if HAVE_EMAIL:
-        if process_mhtml_standard(raw, src_container, out_base, inp_root, flatten, counts, dry_run, phone_tag, corrupt_tracker):
+        if process_mhtml_standard(preprocess_mhtml(raw), src_container, out_base, inp_root, flatten, counts, dry_run, phone_tag, corrupt_tracker):
             return True
     # Fallback to HTTP-dump
     return process_httpdump(raw, src_container, out_base, inp_root, flatten, counts, dry_run, phone_tag, corrupt_tracker)
@@ -870,7 +942,7 @@ def sort_dump(args, original_input: Path, out: Path, java):
                     counts["charaden"] += 1
                     
                     
-                elif action == "extract_img_header_jpg":
+                elif action in ("extract_img_header_jpg", "extract_detected_assets"):
                     rel_parent = src.parent.relative_to(inp)
                     process_img_file(src, out, rel_parent, args.flatten,
                                      args.dry_run, phone_tag, counts,
@@ -903,7 +975,7 @@ def sort_dump(args, original_input: Path, out: Path, java):
 
                 elif action == "extract_mhtdmt":
                     processed = process_mhtdmt_file(src, out, inp, args.flatten, counts, args.dry_run, phone_tag, corrupt_images)
-                    if args.move and processed and not args.dry_run:
+                    if args.move and processed and not args.dry_run and src.suffix.lower() in ('.mht', '.dmt'):
                         try: src.unlink()
                         except Exception: pass
 

@@ -18,6 +18,7 @@ import zipfile
 
 from PIL import Image
 from Keitai_Media import find_gifs, image_info, media_end
+from Keitai_Formats import detected_payloads, nf32_responses
 
 MAX_MEMBER = 64 * 1024 * 1024
 MAX_ARCHIVE = 256 * 1024 * 1024
@@ -187,7 +188,16 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                     relative = Path(prefix, *(safe_name(p) for p in path.parts))
                     emit(content, category, path.name, validation='ZIP CRC checked', relative=relative)
 
+        mime_index = 0
+
         def mime_assets(raw):
+            nonlocal mime_index
+            if raw.startswith(b'NF32PS00'):
+                messages, tail = nf32_responses(raw)
+                recovered = sum(mime_assets(message) for message in messages)
+                if tail and any(byte not in (0, 255) for byte in tail):
+                    record['notes'].append('Unparsed NF32 tail retained in source archive')
+                return recovered
             # Strip a single HTTP request/status line, retaining MIME headers.
             if raw.startswith((b'HTTP/', b'POST ', b'GET ')):
                 raw = raw.split(b'\n', 1)[1]
@@ -197,7 +207,8 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
             extensions = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/gif': '.gif',
                           'image/bmp': '.bmp', 'text/html': '.html',
                           'application/x-shockwave-flash': '.swf', 'application/pdf': '.pdf',
-                          'video/3gpp': '.3gp', 'audio/midi': '.mid'}
+                          'video/3gpp': '.3gp', 'audio/3gpp': '.3gp', 'video/3gpp2': '.3g2',
+                          'video/mp4': '.mp4', 'audio/mp4': '.m4a', 'audio/midi': '.mid'}
             for index, part in enumerate(msg.walk()):
                 if part.is_multipart():
                     continue
@@ -210,11 +221,21 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                 name = part.get_filename() or part.get('Content-Location') or f'part{index}'
                 name = safe_name(Path(urlparse(name).path).stem or f'part{index}') + extensions[ctype]
                 # Every part gets an index: identical Content-Location values are valid.
-                name = f'{index:03d}_' + name
+                name = f'{mime_index:03d}_' + name
+                mime_index += 1
                 if extensions[ctype] in IMAGE_EXTS | {'.swf'}:
-                    emit_media(payload, name)
+                    try:
+                        emit_media(payload, name)
+                    except (ValueError, OSError) as error:
+                        # Keep damaged/mislabeled attachments and continue with
+                        # later MIME parts instead of failing the whole message.
+                        record['notes'].append(f'Integrity warning: MIME part {mime_index - 1}: {error}')
+                        category = {'.jpg': 'jpgs', '.png': 'png', '.gif': 'gifs',
+                                    '.bmp': 'bmp', '.swf': 'flash'}[extensions[ctype]]
+                        emit(payload, category, name, validation='MIME payload retained with integrity warning')
                 else:
-                    category = {'.html': 'html', '.pdf': 'pdf', '.3gp': 'videos', '.mid': 'midi'}[extensions[ctype]]
+                    category = {'.html': 'html', '.pdf': 'pdf', '.3gp': 'videos', '.3g2': 'videos',
+                                '.mp4': 'videos', '.m4a': 'videos', '.mid': 'midi'}[extensions[ctype]]
                     emit(payload, category, name, validation='MIME transfer decoded')
                 n += 1
             return n
@@ -236,12 +257,15 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                 group = (Path('appli-slots') / rel.parent.parent.parent / f'slot_{int(number):03d}')
                 suffix = {'jar': '.jar', 'sp': '.sp', 'adffile': '.jam', 'sdffile': '.sdf', 'adf': '.adf', 'amt': '.amt'}[kind]
                 if kind == 'jar':
-                    with zipfile.ZipFile(io.BytesIO(data)) as z:
-                        if sum(m.file_size for m in z.infolist()) > MAX_ARCHIVE:
-                            raise ValueError('JAR exceeds archive size limit')
-                        if z.testzip() is not None:
-                            raise ValueError('JAR CRC failure')
-                emit(data, 'appli', title + suffix, validation='ZIP CRC checked' if kind == 'jar' else 'original NEC app component')
+                    try:
+                        with zipfile.ZipFile(io.BytesIO(data)) as z:
+                            if sum(m.file_size for m in z.infolist()) > MAX_ARCHIVE:
+                                raise ValueError('JAR exceeds archive size limit')
+                            if z.testzip() is not None:
+                                raise ValueError('JAR CRC failure')
+                    except Exception as error:
+                        record['notes'].append(f'Integrity warning: {error}; original JAR exported unchanged')
+                emit(data, 'appli', title + suffix, validation='original NEC app component')
             elif is_nec_icons:
                 pos = 0
                 while pos < len(data):
@@ -261,6 +285,26 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                     except ValueError as error:
                         record['notes'].append(f'Unparsed icon data at {pos:#x}: {error}')
                         break
+            elif (payloads := detected_payloads(src)):
+                categories = {'.jpg': 'jpgs', '.gif': 'gifs', '.png': 'png', '.bmp': 'bmp',
+                              '.swf': 'flash', '.pdf': 'pdf', '.mld': 'melodies', '.mid': 'midi',
+                              '.3gp': 'videos', '.3g2': 'videos', '.mp4': 'videos', '.m4a': 'videos'}
+                for item in payloads:
+                    payload = data[item.offset:item.offset + item.size]
+                    category = categories[item.extension]
+                    if item.extension in IMAGE_EXTS:
+                        try:
+                            with Image.open(io.BytesIO(payload)) as image:
+                                if item.extension == '.gif':
+                                    category = 'emoji' if image.size == (20, 20) else 'gifs'
+                                elif legacy.is_camera_image(image):
+                                    category = 'camera photos'
+                        except Exception:
+                            pass  # emit() retains undecodable images in Corrupt.
+                    if item.warning:
+                        record['notes'].append('Integrity warning: ' + item.warning)
+                    emit(payload, category, item.name + item.extension, item.offset,
+                         validation='header and payload lengths checked' if not item.warning else item.warning)
             elif ext == '.img' and len(data) >= 472 and int.from_bytes(data[:4], 'little') in (2, 3):
                 nsize = int.from_bytes(data[460:464], 'little')
                 if not 0 < nsize <= 1024 or 472 + nsize > len(data):
@@ -294,7 +338,7 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
                     emit(data, 'appli', src.stem + '.jar', validation='ZIP CRC checked')
                 else:
                     unpack_zip(data, 'archives')
-            elif data.startswith((b'Decomail-Template', b'MIME-Version:', b'Content-Type:', b'HTTP/', b'POST ')) or ext in ('.dmt', '.mht'):
+            elif data.startswith((b'NF32PS00', b'Decomail-Template', b'MIME-Version:', b'Content-Type:', b'HTTP/', b'POST ')) or ext in ('.dmt', '.mht'):
                 mime_assets(data)
                 record['notes'].append('Container/message retained; only recognized MIME asset parts exported')
             elif ext == '.afd':
@@ -335,6 +379,8 @@ def process_tree(input_dir, output_dir, *, phone='', flatten=False, dry_run=Fals
             if record['outputs']:
                 record['status'] = 'exported'
             if any(p['validation'] == 'image decode failed' for p in record['outputs']):
+                record['status'] = 'partial'
+            if any(note.startswith('Integrity warning:') for note in record['notes']):
                 record['status'] = 'partial'
             if any(n.startswith(('Unparsed', 'Unrecognized')) for n in record['notes']):
                 if record['outputs']:

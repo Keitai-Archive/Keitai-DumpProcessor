@@ -24,6 +24,7 @@
     <Compile Include="Keitai_DumpProcessor.py" />
     <Compile Include="Keitai_AssetRecovery.py" />
     <Compile Include="Keitai_Media.py" />
+    <Compile Include="Keitai_Formats.py" />
     <Compile Include="Keitai_PanasonicHeaderStrip.py" />
     <Compile Include="Keitai_ExternalTools.py" />
     <Compile Include="Keitai_Java.py" />

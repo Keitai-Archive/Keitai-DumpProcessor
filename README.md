@@ -2,6 +2,7 @@
 Extracts and Process Keitai Dumps in whole
 Recursive sorter for Keitai assets with:
 - Automatic discovery and conversion of raw Java app stores using KeitaiTools
+- Header detection for extensionless movies, images, Flash, and saved web/mail assets
 - .img header extraction: legacy JPEG payloads at 0x80 and NEC payloads at
   0xBC, detected by JPEG magic. NEC titles start at 0x1F; legacy titles at 0x30.
 - .mht / .dmt extraction:
@@ -26,7 +27,7 @@ Categories:
 - midi         = .mid
 - melodies     = .mld, .mel, .dwn
 - toruca       = .trc
-- videos       = .3gp, .mp2
+- videos       = .3gp, .3g2, .mp4, .m4a, .mp2
 - PDF		  = .pdf
 
 Usage:
